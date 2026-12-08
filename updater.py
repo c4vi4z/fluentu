@@ -2,7 +2,7 @@ import os, sys, re, json, ssl, zipfile, platform, subprocess, webbrowser
 import urllib.request, urllib.error
 import bot
 
-REPO = "c4vi4z/fluentubot"
+REPO = "c4vi4z/fluentu"
 FROZEN = getattr(sys, "frozen", False)
 
 try:

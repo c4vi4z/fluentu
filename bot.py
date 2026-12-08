@@ -33,7 +33,7 @@ LOG_PATH = os.path.join(PARENT, "fluentubot.log")
 os.makedirs(PARENT, exist_ok=True)
 
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.6"
 INSTALLER_API = 99
 
 DELAY_MIN = 0.8
@@ -394,6 +394,8 @@ SEL = {
     "mc": "#selectAnswerButtons button.btn-answer",
     "order": ".buttons-block button[data-word]",
     "input": "input[type='text'], textarea",
+    "letters": "#input-letters-container input.letter",
+    "check": "#quiz-answer-btn button",
     "quiz_link": "a[href*='/learning/']",
     "restart": "a, button",
 }
@@ -494,8 +496,8 @@ def load_kb():
                     k = k + "|" + nrm(v)
                 fixed[k] = v
             kb["defs"] = fixed
-            kb["fr2en"] = {sent_key(k): v for k, v in kb["fr2en"].items()}
-            kb["en2fr"] = {sent_key(k): v for k, v in kb["en2fr"].items()}
+            kb["fr2en"] = {sent_key(k): v for k, v in kb["fr2en"].items() if sent_key(k)}
+            kb["en2fr"] = {sent_key(k): v for k, v in kb["en2fr"].items() if sent_key(k)}
         except Exception as e:
             file_log("kb lezen mislukt: " + type(e).__name__)
 
@@ -615,7 +617,7 @@ def find_green(btns):
 
 
 DK_JS = """
-const want = ["don't know", "don\u2019t know", "dont know", "weet niet", "ik weet het niet"];
+const want = ["don't know", "don\u2019t know", "dont know", "weet niet", "ik weet het niet", "can't speak now", "can\u2019t speak now"];
 const els = [...document.querySelectorAll('button,a,div,span')].filter(e => {
   const t = (e.innerText || '').trim().toLowerCase();
   return want.includes(t) && e.offsetParent !== null && e.children.length <= 2;
@@ -625,7 +627,7 @@ return els.length ? els[els.length - 1] : null;
 
 
 def dont_know_btn():
-    for css in ("#quiz-do-not-know-btn button", "#quiz-do-not-know-btn a", "#quiz-do-not-know-btn"):
+    for css in ("#quiz-do-not-know-btn a", "#quiz-do-not-know-btn button", "#quiz-do-not-know-btn"):
         el = first(css)
         if el is not None:
             return el
@@ -633,6 +635,27 @@ def dont_know_btn():
         return driver.execute_script(DK_JS)
     except Exception:
         return None
+
+
+INFO_JS = """
+const s = arguments[0];
+const a = s.querySelector('.quiz-clip-preview-active-word');
+const any = a || s.querySelector('[data-studied-phrase]') || document.querySelector('.captions-view [data-studied-phrase]');
+if (!any) return null;
+const g = (e, k) => (e && e.getAttribute(k)) || '';
+return {
+  word: g(a, 'data-word'), ispeech: g(a, 'data-tkn-ispeech-id'), definition: g(a, 'data-definition'),
+  native: g(any, 'data-native-phrase'), studied: g(any, 'data-studied-phrase'),
+};
+"""
+
+
+def dom_info(slide):
+    """woord/zin die fluentu zelf in de vraag-html heeft staan (actieve woord + vertaling)."""
+    try:
+        return driver.execute_script(INFO_JS, slide) or {}
+    except Exception:
+        return {}
 
 
 def wait_user_answer(timeout=180):
@@ -666,7 +689,21 @@ def do_mc(slide):
     log("keuze: " + key[:80])
 
     choice = None
-    if key in kb["mem"] and nrm(kb["mem"][key]) in opts:
+    info = dom_info(slide)
+    if info.get("ispeech"):
+        for i, b in enumerate(btns):
+            if b.get_attribute("data-tkn-ispeech-id") == info["ispeech"]:
+                choice = i
+                break
+    if choice is None and info.get("word") and nrm(info["word"]) in opts:
+        choice = opts.index(nrm(info["word"]))
+    if choice is None and info.get("native"):
+        nk = sent_key(info["native"])
+        for i, l in enumerate(labels):
+            if sent_key(l) == nk:
+                choice = i
+                break
+    if choice is None and key in kb["mem"] and nrm(kb["mem"][key]) in opts:
         choice = opts.index(nrm(kb["mem"][key]))
     if choice is None and hint:
         for w in find_defs(hint):
@@ -677,6 +714,8 @@ def do_mc(slide):
         body = [l for l in cue_lines if not l.lower().startswith("hint:")]
         cands = [" ".join(body)] + [" ".join(body[i:]) for i in range(1, min(len(body), 3))] + body
         for c in cands:
+            if not sent_key(c):
+                continue
             tr = kb["fr2en"].get(sent_key(c))
             if tr and nrm(tr) in opts:
                 choice = opts.index(nrm(tr))
@@ -728,70 +767,172 @@ def do_mc(slide):
 
 # ---------- klik in volgorde ----------
 def do_order():
-    n = len(vis(SEL["order"]))
-    log("volgorde: " + str(n) + " woorden")
-    for place in range(n):
+    # data-place = positie in de hele zin (inclusief al ingevulde woorden en leestekens),
+    # dus de knoppen hebben bv. 2, 4, 7, 6. gewoon oplopend klikken.
+    places = []
+    for b in vis(SEL["order"]):
+        p = (b.get_attribute("data-place") or "").strip()
+        if p.lstrip("-").isdigit():
+            places.append(int(p))
+    places.sort()
+    log("volgorde: " + str(len(places)) + " woorden")
+    if not places:
+        dump_debug("order-geen-places")
+        raise RuntimeError("volgorde: geen data-place gevonden")
+    for place in places:
         btn = None
-        for b in vis(SEL["order"]):
-            if b.get_attribute("data-place") == str(place):
-                btn = b
+        for _ in range(6):
+            for b in vis(SEL["order"]):
+                if b.get_attribute("data-place") == str(place):
+                    btn = b
+                    break
+            if btn is not None:
                 break
+            pause(0.3)
         if btn is None:
             dump_debug("order-mist-knop")
             raise RuntimeError("volgorde knop " + str(place) + " niet gevonden")
         click(btn)
         pause(random.uniform(0.3, 0.9))
+    pause(0.3)
+    click_check()
+    tip = wait_result()
+    if tip:
+        log("  fluentu: " + tip)
     bump("volgorde")
 
 
 # ---------- typen (best effort) ----------
+TIP_JS = """
+const e = document.querySelector('.js-answer-tip');
+if (!e || e.offsetParent === null) return '';
+const cs = getComputedStyle(e);
+if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return '';
+return (e.innerText || '').trim().toLowerCase();
+"""
+
+
+def answer_tip():
+    try:
+        return driver.execute_script(TIP_JS) or ""
+    except Exception:
+        return ""
+
+
+def letters_only(s):
+    return re.sub(r"[\W_]+", "", s or "")
+
+
+def click_check():
+    for b in vis(SEL["check"]):
+        if "disabled" in (b.get_attribute("class") or ""):
+            continue
+        click(b)
+        return True
+    return False
+
+
+def wait_result(seconds=3.5):
+    """wacht tot fluentu 'Correct!' toont of de Continue knop verschijnt."""
+    end = time.time() + seconds
+    while time.time() < end:
+        pause(0.25)
+        tip = answer_tip()
+        if tip or first(SEL["next"]):
+            return tip
+    return ""
+
+
+def do_speak():
+    dk = dont_know_btn()
+    if dk is None:
+        pause(0.5)
+        return
+    log("spreken -> 'kan nu niet praten'")
+    click(dk)
+    bump("spreken")
+    pause(0.8)
+
+
 def do_typed(slide):
     ls = lines_of(slide)
     hint = ""
     for l in ls:
         if l.lower().startswith("hint:"):
             hint = l[5:].strip()
-    cue = " | ".join(ls[:4])[:90]
-    log("typen: " + cue)
+    log("typen: " + " | ".join(ls[:4])[:90])
     dump_debug("typen")
-    word = find_def(hint)
-    ans = word.replace("...", " ").strip() if word else None
-    if ans is None:
-        for l in ls:
-            fr = kb["en2fr"].get(sent_key(l))
-            if fr:
-                ans = fr
+    info = dom_info(slide)
+
+    ids = [b.get_attribute("id") for b in vis(SEL["letters"])]
+    big = None if ids else first("textarea, input[type='text']", slide)
+
+    cands = []
+    if big is not None and info.get("studied"):
+        cands.append(info["studied"])
+    if info.get("word"):
+        cands.append(info["word"])
+    for w in find_defs(hint):
+        cands.append(w.replace("...", " "))
+    for l in ls:
+        fr = kb["en2fr"].get(sent_key(l)) if sent_key(l) else None
+        if fr:
+            cands.append(fr)
+
+    ans = None
+    if ids:
+        # letter-vakjes: fluentu zet apostrofs en spaties zelf neer, dus alleen letters typen.
+        for c in cands:
+            if len(letters_only(c)) == len(ids):
+                ans = letters_only(c)
                 break
+    elif big is not None and cands:
+        ans = tidy(cands[0])  # groot tekstvak: alles zelf typen
+
     if ans is None and ASK_UNKNOWN and ask_open is not None:
-        res = ask_open(cue)
+        res = ask_open(" | ".join(ls[:3])[:120])
         if res is None:
             raise Stopped()
         if res == "":
             wait_user_answer()
             return
-        ans = res
-    if ans:
-        log("  -> " + ans)
-        box = first(SEL["input"], slide)
-        if box is not None:
-            box.click()
-            box.send_keys(ans)
-            box.send_keys(Keys.ENTER)
-        else:
-            from selenium.webdriver.common.action_chains import ActionChains
-            ActionChains(driver).send_keys(ans).send_keys(Keys.ENTER).perform()
-        bump("getypt")
+        ans = letters_only(res) if ids else res
+
+    if ans is None:
+        dk = dont_know_btn()
+        if dk is None:
+            dump_debug("typen-geen-knop")
+            raise RuntimeError("typvraag: geen antwoord en geen 'weet niet' knop")
+        log("  onbekend -> 'weet niet'")
+        click(dk)
         pause(0.8)
-        dump_debug("typen-na")
+        dump_debug("typen-reveal")
         return
-    dk = dont_know_btn()
-    if dk is None:
-        dump_debug("typen-geen-knop")
-        raise RuntimeError("typvraag: geen antwoord en geen 'weet niet' knop")
-    log("  onbekend -> 'weet niet'")
-    click(dk)
-    pause(0.8)
-    dump_debug("typen-reveal")
+
+    log("  -> " + ans + ("  (" + str(len(ids)) + " vakjes)" if ids else "  (groot vak)"))
+    if ids:
+        for cid, ch in zip(ids, ans):
+            inp = driver.find_element(By.CSS_SELECTOR, "#" + cid)
+            inp.send_keys(ch)
+            pause(random.uniform(0.04, 0.14))
+        last = driver.find_element(By.CSS_SELECTOR, "#" + ids[-1])
+    else:
+        click(big)
+        try:
+            big.clear()
+        except Exception:
+            pass
+        big.send_keys(ans)
+        last = big
+    pause(0.3)
+    if not click_check():
+        last.send_keys(Keys.ENTER)
+    bump("getypt")
+    tip = wait_result()
+    if tip:
+        log("  fluentu: " + tip)
+    if not first(SEL["next"]):
+        dump_debug("typen-niet-gelukt")
 
 
 # ---------- leerscherm ----------
@@ -801,11 +942,13 @@ def learn(slide):
     dump_debug("leren")
     if len(ls) >= 3 and ls[2].startswith("("):
         kb["defs"][dkey(ls[2], ls[1])] = ls[1]
-        if len(ls) >= 5:
-            kb["fr2en"][sent_key(ls[-2])] = ls[-1]
-            kb["en2fr"][sent_key(ls[-1])] = tidy(ls[-2])
-        save_kb()
         bump("woorden")
+    info = dom_info(slide)
+    if info.get("studied") and info.get("native"):
+        if sent_key(info["studied"]) and sent_key(info["native"]):
+            kb["fr2en"][sent_key(info["studied"])] = info["native"]
+            kb["en2fr"][sent_key(info["native"])] = tidy(info["studied"])
+    save_kb()
 
 
 # ---------- videopagina scannen ----------
@@ -902,12 +1045,27 @@ def step():
         return "ok"
     if slide is None:
         return "noslide"
+    head = heading(slide)
+    if head.startswith("loading") or "loading words" in inner_text(slide).lower():
+        pause(0.7)
+        return "ok"
     if first(SEL["order"]):
         do_order()
     elif first(SEL["mc"]):
         do_mc(slide)
-    else:
+    elif head.startswith("listen and repeat") or first(".quiz-speaking-mic-button"):
+        do_speak()
+    elif first(SEL["letters"]) or first("textarea, input[type='text']", slide):
         do_typed(slide)
+    else:
+        dk = dont_know_btn()
+        if dk is None:
+            pause(0.7)  # nog aan het laden of onbekend scherm: signatuur-check stopt als het blijft hangen
+        else:
+            log("onbekend scherm: " + head[:40] + " -> 'weet niet'")
+            dump_debug("onbekend")
+            click(dk)
+            pause(0.8)
     return "ok"
 
 
