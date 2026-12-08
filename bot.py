@@ -33,7 +33,7 @@ LOG_PATH = os.path.join(PARENT, "fluentubot.log")
 os.makedirs(PARENT, exist_ok=True)
 
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 INSTALLER_API = 99
 
 DELAY_MIN = 0.8
@@ -399,7 +399,7 @@ SEL = {
 }
 RESTART_RE = re.compile(r"practi[cs]e|oefen|again|opnieuw|restart|retry|quiz", re.I)
 
-kb = {"defs": {}, "mem": {}, "fr2en": {}}  # defs: definitie->woord, mem: vraag->antwoord, fr2en: zin->vertaling
+kb = {"defs": {}, "mem": {}, "fr2en": {}, "en2fr": {}}  # defs: "tags|definitie|woord"->woord, mem: vraag->antwoord, fr2en: zin->vertaling, en2fr: omgekeerd
 dump_count = {}
 reveal_fail = {}
 stats = {}
@@ -412,11 +412,66 @@ def bump(name):
 # ---------- kennisbank ----------
 def nrm(s):
     s = (s or "").lower().replace("\u2026", " ").replace("...", " ")
+    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u00a0", " ")
     return " ".join(s.split())
 
 
-def clean_sent(s):
-    return re.sub(r"\s+([.,!?;:])", r"\1", nrm(s))
+def sent_key(s):
+    """zin -> sleutel zonder leestekens/hoofdletters. 'm\' as' en 'm\'as' worden gelijk."""
+    s = nrm(s)
+    s = re.sub(r"'\s+", "'", s)
+    s = re.sub(r"[^\w']+", " ", s)
+    return " ".join(s.split())
+
+
+def tidy(s):
+    """zin netjes maken om te typen: geen spatie voor leestekens of na apostrof."""
+    s = (s or "").replace("\u2019", "'")
+    s = re.sub(r"\s+([.,!?;:])", r"\1", s)
+    s = re.sub(r"'\s+", "'", s)
+    return " ".join(s.split()).rstrip(" ,;")
+
+
+def hint_key(s):
+    """definitie/hint -> sleutel waarbij de volgorde van (tags) niet uitmaakt."""
+    s = nrm(s)
+    tags = sorted(re.findall(r"\(([^)]*)\)", s))
+    rest = nrm(re.sub(r"\([^)]*\)", " ", s))
+    return ",".join(tags) + "|" + rest
+
+
+def dkey(definition, word):
+    return hint_key(definition) + "|" + nrm(word)
+
+
+def find_defs(hint):
+    """alle woorden die bij een hint passen, beste eerst. match op tekst, tags geven voorrang."""
+    if not hint:
+        return []
+    hk = hint_key(hint)
+    htags, hrest = hk.split("|", 1)
+    hset = set(x for x in htags.split(",") if x)
+    scored = []
+    for dk, w in kb["defs"].items():
+        parts = dk.split("|", 2)
+        if len(parts) < 2:
+            continue
+        r2 = parts[1]
+        if r2 == hrest or (min(len(r2), len(hrest)) >= 8 and (r2.startswith(hrest) or hrest.startswith(r2))):
+            kset = set(x for x in parts[0].split(",") if x)
+            score = len(hset & kset) - 0.01 * len(hset ^ kset) + (5 if r2 == hrest else 0)
+            scored.append((score, w))
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for _, w in scored:
+        if w not in out:
+            out.append(w)
+    return out
+
+
+def find_def(hint):
+    r = find_defs(hint)
+    return r[0] if r else None
 
 
 def load_kb():
@@ -429,6 +484,18 @@ def load_kb():
                 data = json.load(f)
             for k in kb:
                 kb[k].update(data.get(k, {}))
+            # oude sleutels omzetten naar "tags|definitie|woord"
+            fixed = {}
+            for k, v in kb["defs"].items():
+                n = k.count("|")
+                if n == 0:
+                    k = hint_key(k) + "|" + nrm(v)
+                elif n == 1:
+                    k = k + "|" + nrm(v)
+                fixed[k] = v
+            kb["defs"] = fixed
+            kb["fr2en"] = {sent_key(k): v for k, v in kb["fr2en"].items()}
+            kb["en2fr"] = {sent_key(k): v for k, v in kb["en2fr"].items()}
         except Exception as e:
             file_log("kb lezen mislukt: " + type(e).__name__)
 
@@ -547,6 +614,27 @@ def find_green(btns):
     return None
 
 
+DK_JS = """
+const want = ["don't know", "don\u2019t know", "dont know", "weet niet", "ik weet het niet"];
+const els = [...document.querySelectorAll('button,a,div,span')].filter(e => {
+  const t = (e.innerText || '').trim().toLowerCase();
+  return want.includes(t) && e.offsetParent !== null && e.children.length <= 2;
+});
+return els.length ? els[els.length - 1] : null;
+"""
+
+
+def dont_know_btn():
+    for css in ("#quiz-do-not-know-btn button", "#quiz-do-not-know-btn a", "#quiz-do-not-know-btn"):
+        el = first(css)
+        if el is not None:
+            return el
+    try:
+        return driver.execute_script(DK_JS)
+    except Exception:
+        return None
+
+
 def wait_user_answer(timeout=180):
     end = time.time() + timeout
     while time.time() < end:
@@ -574,19 +662,22 @@ def do_mc(slide):
     hint = ""
     for l in cue_lines:
         if l.lower().startswith("hint:"):
-            hint = nrm(l[5:])
+            hint = l[5:].strip()
     log("keuze: " + key[:80])
 
     choice = None
     if key in kb["mem"] and nrm(kb["mem"][key]) in opts:
         choice = opts.index(nrm(kb["mem"][key]))
-    if choice is None and hint and hint in kb["defs"]:
-        w = nrm(kb["defs"][hint])
-        if w in opts:
-            choice = opts.index(w)
+    if choice is None and hint:
+        for w in find_defs(hint):
+            if nrm(w) in opts:
+                choice = opts.index(nrm(w))
+                break
     if choice is None:
-        for l in cue_lines:
-            tr = kb["fr2en"].get(clean_sent(l))
+        body = [l for l in cue_lines if not l.lower().startswith("hint:")]
+        cands = [" ".join(body)] + [" ".join(body[i:]) for i in range(1, min(len(body), 3))] + body
+        for c in cands:
+            tr = kb["fr2en"].get(sent_key(c))
             if tr and nrm(tr) in opts:
                 choice = opts.index(nrm(tr))
                 break
@@ -607,7 +698,7 @@ def do_mc(slide):
                 return
         else:
             n = reveal_fail.get(key, 0)
-            dk = first(SEL["dont_know"])
+            dk = dont_know_btn()
             if dk is None or n >= 3:
                 dump_debug("mc-geen-reveal")
                 raise RuntimeError("kan vraag niet beantwoorden of laten zien: " + key[:70])
@@ -659,12 +750,18 @@ def do_typed(slide):
     hint = ""
     for l in ls:
         if l.lower().startswith("hint:"):
-            hint = nrm(l[5:])
+            hint = l[5:].strip()
     cue = " | ".join(ls[:4])[:90]
     log("typen: " + cue)
     dump_debug("typen")
-    word = kb["defs"].get(hint) if hint else None
+    word = find_def(hint)
     ans = word.replace("...", " ").strip() if word else None
+    if ans is None:
+        for l in ls:
+            fr = kb["en2fr"].get(sent_key(l))
+            if fr:
+                ans = fr
+                break
     if ans is None and ASK_UNKNOWN and ask_open is not None:
         res = ask_open(cue)
         if res is None:
@@ -687,7 +784,7 @@ def do_typed(slide):
         pause(0.8)
         dump_debug("typen-na")
         return
-    dk = first(SEL["dont_know"])
+    dk = dont_know_btn()
     if dk is None:
         dump_debug("typen-geen-knop")
         raise RuntimeError("typvraag: geen antwoord en geen 'weet niet' knop")
@@ -703,11 +800,69 @@ def learn(slide):
     log("leren: " + " | ".join(ls)[:100])
     dump_debug("leren")
     if len(ls) >= 3 and ls[2].startswith("("):
-        kb["defs"][nrm(ls[2])] = ls[1]
+        kb["defs"][dkey(ls[2], ls[1])] = ls[1]
         if len(ls) >= 5:
-            kb["fr2en"][clean_sent(ls[-2])] = ls[-1]
+            kb["fr2en"][sent_key(ls[-2])] = ls[-1]
+            kb["en2fr"][sent_key(ls[-1])] = tidy(ls[-2])
         save_kb()
         bump("woorden")
+
+
+# ---------- videopagina scannen ----------
+SCAN_JS = """
+const TAGS = ['data-part-of-speech', 'data-style', 'data-gender', 'data-quantity', 'data-tense', 'data-formality', 'data-form', 'data-casus', 'data-persons'];
+const out = {words: [], vocab: [], sentences: []};
+document.querySelectorAll('#dialogue .phrase-words').forEach(pw => {
+  const wrap = pw.parentElement;
+  const tr = wrap ? wrap.querySelector('.phrase-translation') : null;
+  const any = pw.querySelector('[data-studied-phrase]');
+  if (any) {
+    const fr = any.getAttribute('data-studied-phrase') || '';
+    const en = (tr && tr.textContent.trim()) || any.getAttribute('data-native-phrase') || '';
+    if (fr && en) out.sentences.push({fr: fr, en: en});
+  }
+  pw.querySelectorAll('[data-word][data-definition]').forEach(el => {
+    if (el.className && /ignored/.test(String(el.className))) return;
+    const word = el.getAttribute('data-word') || '';
+    const def = el.getAttribute('data-definition') || '';
+    if (!word || !def) return;
+    const tags = TAGS.map(a => (el.getAttribute(a) || '').trim()).filter(x => x);
+    out.words.push({word: word, definition: def, tags: tags});
+  });
+});
+document.querySelectorAll('#vocab-list tr[data-word]').forEach(tr => {
+  const word = tr.getAttribute('data-word') || '';
+  const def = tr.getAttribute('data-definition') || '';
+  if (word && def) out.vocab.push({word: word, definition: def});
+});
+return out;
+"""
+
+
+def scan_video_page():
+    """leest woordenlijst + dialoog van de videopagina in de kennisbank."""
+    dump_debug("video")
+    try:
+        data = driver.execute_script(SCAN_JS) or {}
+    except Exception as e:
+        file_log("video scan fout: " + type(e).__name__)
+        return
+    nw = nv = ns = 0
+    for w in data.get("words", []):
+        kb["defs"][dkey(" ".join(w.get("tags", [])) + " " + w["definition"], w["word"])] = w["word"]
+        nw += 1
+    for v in data.get("vocab", []):
+        kb["defs"][dkey(v["definition"], v["word"])] = v["word"]
+        nv += 1
+    for s in data.get("sentences", []):
+        kb["fr2en"][sent_key(s["fr"])] = s["en"]
+        kb["en2fr"][sent_key(s["en"])] = tidy(s["fr"])
+        ns += 1
+    save_kb()
+    log("videopagina: " + str(nv) + " vocab, " + str(nw) + " woorden, " + str(ns) + " zinnen gelezen")
+    if nw + nv + ns == 0:
+        log("niks gevonden op de pagina, html staat in de debugmap (video-1)")
+    bump("zinnen")
 
 
 # ---------- hoofdlus ----------
@@ -780,6 +935,8 @@ def run(opts=None):
     round_no = 1
     last, same, restarts = None, 0, 0
     try:
+        if "/video/" in driver.current_url:
+            scan_video_page()
         goto_quiz()
         log("ronde 1")
         while True:
