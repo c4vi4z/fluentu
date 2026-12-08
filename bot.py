@@ -1,0 +1,816 @@
+import os, sys, re, time, stat, platform, zipfile, shutil, ssl, subprocess, random, threading, traceback
+import urllib.request, urllib.error
+from selenium import webdriver
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.support.ui import WebDriverWait
+
+try:
+    import certifi
+    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    ssl_ctx = ssl.create_default_context()
+
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    RES = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    if sys.platform.startswith("win"):
+        PARENT = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "FluentUBot")
+    elif sys.platform == "darwin":
+        PARENT = os.path.expanduser("~/Library/Application Support/FluentUBot")
+    else:
+        PARENT = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "fluentubot")
+    BASE = os.path.join(PARENT, "app")
+else:
+    RES = os.path.dirname(os.path.abspath(__file__))
+    BASE = RES
+    PARENT = os.path.dirname(BASE)
+PROFILE = os.path.join(PARENT, "chrome-profile")
+LOG_PATH = os.path.join(PARENT, "fluentubot.log")
+os.makedirs(PARENT, exist_ok=True)
+
+
+APP_VERSION = "1.0.0"
+INSTALLER_API = 99
+
+DELAY_MIN = 0.8
+DELAY_MAX = 3
+KNOW_DELAY = 0.3
+
+VERSION = "153.0.8010.52"
+DL_URL = "https://storage.googleapis.com/chrome-for-testing-public/{v}/{p}/{name}-{p}.zip"
+
+log = print
+ask_open = None
+ask_mc = None
+stop = None
+driver = None
+
+SYSTEM_BROWSER = False
+system = platform.system()
+machine = platform.machine().lower()
+arm = machine in ("arm64", "aarch64")
+if system == "Linux":
+    if arm or machine.startswith("arm"):
+        SYSTEM_BROWSER = True
+        PLAT = "linux-arm"
+    else:
+        PLAT = "linux64"
+elif system == "Darwin":
+    PLAT = "mac-arm64" if arm else "mac-x64"
+elif system == "Windows":
+    PLAT = "win64" if sys.maxsize > 2**32 else "win32"
+else:
+    raise RuntimeError("niet ondersteund os: " + system)
+
+IS_WIN = PLAT.startswith("win")
+NOWIN = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
+
+if PLAT.startswith("mac"):
+    CHROME_REL = os.path.join("Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing")
+elif IS_WIN:
+    CHROME_REL = "chrome.exe"
+else:
+    CHROME_REL = "chrome"
+
+CHROME_DIR = os.path.join(PARENT, "chrome-" + PLAT)
+DRIVER_DIR = os.path.join(PARENT, "chromedriver-" + PLAT)
+CHROME_BIN = os.path.join(CHROME_DIR, CHROME_REL)
+DRIVER_BIN = os.path.join(DRIVER_DIR, "chromedriver.exe" if IS_WIN else "chromedriver")
+
+class Stopped(Exception):
+    pass
+
+
+def file_log(text):
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 1000000:
+            old = LOG_PATH + ".old"
+            if os.path.exists(old):
+                os.remove(old)
+            os.replace(LOG_PATH, old)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + str(text) + "\n")
+    except Exception:
+        pass
+
+
+dbg = file_log
+
+
+def tail_file(path, n):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.readlines()[-n:]
+    except OSError:
+        return []
+
+
+def hook_threads():
+    def hook(args):
+        file_log("thread fout: " + "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)))
+    threading.excepthook = hook
+
+
+def debug_info():
+    try:
+        file_log("==== sessie start ====")
+        file_log("versie " + APP_VERSION + ", installer api " + str(INSTALLER_API))
+        file_log("os " + platform.platform() + ", machine " + platform.machine())
+        if system == "Darwin":
+            file_log("macos " + platform.mac_ver()[0])
+        file_log("python " + sys.version.split()[0] + ", frozen " + str(FROZEN))
+        file_log("plat " + PLAT + ", systeem browser " + str(SYSTEM_BROWSER))
+        file_log("BASE " + BASE)
+        file_log("PARENT " + PARENT)
+        file_log("chrome " + CHROME_BIN + " bestaat " + str(os.path.exists(CHROME_BIN)))
+        file_log("driver " + DRIVER_BIN + " bestaat " + str(os.path.exists(DRIVER_BIN)))
+        file_log("profiel " + PROFILE + " bestaat " + str(os.path.isdir(PROFILE)))
+        file_log("wachttijd " + str(DELAY_MIN) + "-" + str(DELAY_MAX) + "s, leerscherm " + str(KNOW_DELAY) + "s")
+    except Exception as e:
+        file_log("debug info mislukt: " + type(e).__name__)
+
+
+def log_versions():
+    for path in (CHROME_BIN, DRIVER_BIN):
+        if IS_WIN and path == CHROME_BIN:
+            continue
+        name = os.path.basename(path)
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL, creationflags=NOWIN)
+            file_log("versie " + name + ": " + (out.stdout.strip() or out.stderr.strip()))
+        except subprocess.TimeoutExpired:
+            file_log("versie " + name + ": timeout na 15s")
+        except Exception as e:
+            file_log("versie " + name + " fout: " + type(e).__name__ + " " + str(e))
+    if not IS_WIN:
+        try:
+            out = subprocess.run(["file", CHROME_BIN], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+            file_log("file: " + out.stdout.strip())
+        except Exception:
+            pass
+
+
+def check():
+    if stop.is_set():
+        raise Stopped()
+
+
+def pause(secs):
+    end = time.time() + secs
+    while time.time() < end:
+        check()
+        time.sleep(0.1)
+
+
+def word_delay():
+    lo = min(DELAY_MIN, DELAY_MAX)
+    hi = max(DELAY_MIN, DELAY_MAX)
+    pause(random.uniform(lo, hi))
+
+def extract_zip(zip_path, dest):
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            target = os.path.join(dest, info.filename)
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                if os.path.lexists(target):
+                    os.remove(target)
+                os.symlink(zf.read(info).decode(), target)
+                continue
+            with zf.open(info) as src, open(target, "wb") as out:
+                out.write(src.read())
+            if mode:
+                os.chmod(target, stat.S_IMODE(mode) | stat.S_IRUSR | stat.S_IWUSR)
+
+
+def download(name, check_path):
+    if os.path.exists(check_path):
+        return
+    url = DL_URL.format(v=VERSION, p=PLAT, name=name)
+    zip_path = os.path.join(PARENT, name + "-" + PLAT + ".zip")
+    log(name + " downloaden (eenmalig)...")
+
+    try:
+        resp = urllib.request.urlopen(url, context=ssl_ctx, timeout=60)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(
+            "download mislukt (" + str(e.code) + "). versie " + VERSION + " bestaat misschien niet meer. "
+            "zoek een nieuwe op https://googlechromelabs.github.io/chrome-for-testing/"
+            "known-good-versions-with-downloads.json en pas VERSION aan in bot.py"
+        )
+    except urllib.error.URLError as e:
+        raise RuntimeError("geen verbinding of certificaat probleem: " + str(e.reason))
+
+    total = int(resp.headers.get("Content-Length") or 0)
+    done = 0
+    mark = 0
+    with open(zip_path, "wb") as f:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if total > 0:
+                pct = done * 100 // total
+                if pct >= mark + 20:
+                    mark = pct - pct % 20
+                    log("  " + str(pct) + "%")
+    resp.close()
+
+    log(name + " uitpakken...")
+    extract_zip(zip_path, PARENT)
+    os.remove(zip_path)
+
+
+def find_system_browser():
+    browser = None
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        p = shutil.which(name)
+        if p:
+            browser = p
+            break
+    drv = None
+    for name in ("chromedriver", "chromium-chromedriver"):
+        p = shutil.which(name)
+        if p:
+            drv = p
+            break
+    if drv is None:
+        for p in ("/usr/lib/chromium/chromedriver", "/usr/lib/chromium-browser/chromedriver", "/usr/lib64/chromium/chromedriver"):
+            if os.path.exists(p):
+                drv = p
+                break
+    return browser, drv
+
+
+def ensure_browser():
+    global CHROME_BIN, DRIVER_BIN
+    if SYSTEM_BROWSER:
+        browser, drv = find_system_browser()
+        if not browser or not drv:
+            raise RuntimeError(
+                "chromium of chromedriver ontbreekt. installeer met: sudo apt install chromium chromium-driver "
+                "(of: sudo apt install chromium-browser chromium-chromedriver)"
+            )
+        CHROME_BIN = browser
+        DRIVER_BIN = drv
+        return
+    download("chrome", CHROME_BIN)
+    download("chromedriver", DRIVER_BIN)
+    if not IS_WIN:
+        os.chmod(CHROME_BIN, 0o755)
+        os.chmod(DRIVER_BIN, 0o755)
+        helper = os.path.join(CHROME_DIR, "chrome_crashpad_handler")
+        if os.path.exists(helper):
+            os.chmod(helper, 0o755)
+
+
+def alive():
+    if driver is None:
+        return False
+    try:
+        driver.title
+        return True
+    except Exception:
+        return False
+
+
+def clean_locks():
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        p = os.path.join(PROFILE, name)
+        try:
+            if os.path.lexists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def kill_old_chrome():
+    try:
+        if IS_WIN:
+            ps = (
+                "Get-CimInstance Win32_Process -Filter \"name='chrome.exe'\" | "
+                "Where-Object { $_.ExecutablePath -like '" + CHROME_DIR + "*' } | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=NOWIN, timeout=20,
+            )
+        else:
+            subprocess.run(["pkill", "-f", PROFILE], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception as e:
+        file_log("oude chrome opruimen mislukt: " + type(e).__name__)
+
+
+def open_browser(url):
+    global driver
+    if not alive():
+        ensure_browser()
+        file_log("browser start, chrome " + CHROME_BIN)
+        log_versions()
+        opts = Options()
+        opts.binary_location = CHROME_BIN
+        opts.add_argument("--user-data-dir=" + PROFILE)
+        opts.add_argument("--lang=nl")
+        opts.add_argument("--force-device-scale-factor=1")
+        opts.add_argument("--start-maximized")
+        if SYSTEM_BROWSER:
+            opts.add_argument("--no-sandbox")
+            opts.add_argument("--disable-dev-shm-usage")
+        opts.add_experimental_option("prefs", {"intl.accept_languages": "nl,nl-NL,en"})
+        last_err = None
+        for attempt in range(2):
+            file_log("poging " + str(attempt + 1))
+            kill_old_chrome()
+            clean_locks()
+            time.sleep(1)
+            service = Service(DRIVER_BIN, log_output=os.path.join(BASE, "chromedriver.log"))
+            try:
+                driver = webdriver.Chrome(service=service, options=opts)
+                last_err = None
+                break
+            except Exception as e:
+                driver = None
+                last_err = e
+                file_log("chrome start fout: " + type(e).__name__ + " " + str(e)[:600])
+                for line in tail_file(os.path.join(BASE, "chromedriver.log"), 25):
+                    file_log("  chromedriver.log: " + line.rstrip())
+                log("chrome start mislukt, opnieuw proberen...")
+        if last_err is not None:
+            raise RuntimeError(
+                "chrome starten mislukt. details in fluentubot.log (" + type(last_err).__name__ + ")"
+            )
+        try:
+            driver.maximize_window()
+        except Exception:
+            pass
+        file_log("browser open")
+    driver.get(url)
+
+
+def close():
+    global driver
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+        driver = None
+
+
+def click(el):
+    try:
+        el.click()
+    except StaleElementReferenceException:
+        raise
+    except Exception:
+        driver.execute_script("arguments[0].click();", el)
+
+
+
+# ================= fluentu logic =================
+KB_FILE = os.path.join(PARENT, "fluentu-kb.json")
+DEBUG_DIR = os.path.join(PARENT, "debug")
+STUCK_LIMIT = 8
+MAX_RESTARTS = 500
+ASK_UNKNOWN = False  # True = vraag de gebruiker i.p.v. 'weet niet' klikken
+
+SEL = {
+    "slide": "div.quiz-slide.quiz-current-slide",
+    "slide_fallback": "div.boxed.quiz-container",
+    "next": "#quiz-next-round button",
+    "dont_know": "#quiz-do-not-know-btn button",
+    "mc": "#selectAnswerButtons button.btn-answer",
+    "order": ".buttons-block button[data-word]",
+    "input": "input[type='text'], textarea",
+    "quiz_link": "a[href*='/learning/']",
+    "restart": "a, button",
+}
+RESTART_RE = re.compile(r"practi[cs]e|oefen|again|opnieuw|restart|retry|quiz", re.I)
+
+kb = {"defs": {}, "mem": {}, "fr2en": {}}  # defs: definitie->woord, mem: vraag->antwoord, fr2en: zin->vertaling
+dump_count = {}
+reveal_fail = {}
+stats = {}
+
+
+def bump(name):
+    stats[name] = stats.get(name, 0) + 1
+
+
+# ---------- kennisbank ----------
+def nrm(s):
+    s = (s or "").lower().replace("\u2026", " ").replace("...", " ")
+    return " ".join(s.split())
+
+
+def clean_sent(s):
+    return re.sub(r"\s+([.,!?;:])", r"\1", nrm(s))
+
+
+def load_kb():
+    for k in kb:
+        kb[k].clear()
+    if os.path.exists(KB_FILE):
+        try:
+            import json
+            with open(KB_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            for k in kb:
+                kb[k].update(data.get(k, {}))
+        except Exception as e:
+            file_log("kb lezen mislukt: " + type(e).__name__)
+
+
+def save_kb():
+    try:
+        import json
+        with open(KB_FILE, "w", encoding="utf-8") as f:
+            json.dump(kb, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        file_log("kb opslaan mislukt: " + type(e).__name__)
+
+
+def kb_size():
+    load_kb()
+    return len(kb["defs"]) + len(kb["mem"]) + len(kb["fr2en"])
+
+
+def kb_reset():
+    for k in kb:
+        kb[k].clear()
+    try:
+        if os.path.exists(KB_FILE):
+            os.remove(KB_FILE)
+    except OSError:
+        pass
+
+
+# ---------- dom helpers ----------
+def vis(css, root=None):
+    out = []
+    for el in (root or driver).find_elements(By.CSS_SELECTOR, css):
+        try:
+            if el.is_displayed():
+                out.append(el)
+        except StaleElementReferenceException:
+            continue
+    return out
+
+
+def first(css, root=None):
+    els = vis(css, root)
+    return els[0] if els else None
+
+
+def inner_text(el):
+    return driver.execute_script("return arguments[0].innerText || ''", el)
+
+
+def lines_of(el):
+    return [l.strip() for l in inner_text(el).splitlines() if l.strip()]
+
+
+def get_slide():
+    return first(SEL["slide"]) or first(SEL["slide_fallback"])
+
+
+def heading(slide):
+    if slide is None:
+        return ""
+    try:
+        return slide.find_element(By.CSS_SELECTOR, "h1").get_attribute("textContent").strip().lower()
+    except NoSuchElementException:
+        ls = lines_of(slide)
+        return ls[0].lower() if ls else ""
+
+
+def dump_debug(tag):
+    n = dump_count[tag] = dump_count.get(tag, 0) + 1
+    if n > 2:
+        return
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        stem = os.path.join(DEBUG_DIR, tag + "-" + str(n))
+        with open(stem + ".html", "w", encoding="utf-8") as f:
+            f.write(driver.page_source)
+        driver.save_screenshot(stem + ".png")
+        log("debug opgeslagen: " + tag + "-" + str(n) + " (knop 'Debugmap openen')")
+    except Exception as e:
+        file_log("dump mislukt: " + type(e).__name__)
+
+
+# ---------- multiple choice ----------
+GREEN_JS = """
+const el = arguments[0];
+const cls = (el.className || '') + ' ' + ((el.firstElementChild && el.firstElementChild.className) || '');
+return [cls, getComputedStyle(el).backgroundColor];
+"""
+
+
+def mc_label(btn):
+    try:
+        return btn.find_element(By.CSS_SELECTOR, "label").get_attribute("textContent").strip()
+    except NoSuchElementException:
+        return (btn.get_attribute("textContent") or "").strip()
+
+
+def is_green(btn):
+    cls, bg = driver.execute_script(GREEN_JS, btn)
+    if re.search(r"correct|right|success|green", str(cls), re.I) and not re.search(r"incorrect|wrong", str(cls), re.I):
+        return True
+    m = re.findall(r"\d+", bg or "")
+    if len(m) >= 3:
+        r, g, b = int(m[0]), int(m[1]), int(m[2])
+        return g > r + 30 and g > b + 30
+    return False
+
+
+def find_green(btns):
+    for b in btns:
+        try:
+            if is_green(b):
+                return b
+        except StaleElementReferenceException:
+            continue
+    return None
+
+
+def wait_user_answer(timeout=180):
+    end = time.time() + timeout
+    while time.time() < end:
+        check()
+        if first(SEL["next"]):
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def do_mc(slide):
+    btns = vis(SEL["mc"])
+    labels = [mc_label(b) for b in btns]
+    opts = [nrm(t) for t in labels]
+    raw = set(labels)
+    skip = {"don't know", "dont know", "already know", "continue"}
+    cue_lines = []
+    for l in lines_of(slide)[1:]:
+        if l in raw or re.fullmatch(r"\d", l) or l.lower() in skip:
+            continue
+        if any(l.endswith(t) and l[: -len(t)].strip().isdigit() for t in raw):
+            continue
+        cue_lines.append(l)
+    key = nrm(" | ".join(cue_lines))
+    hint = ""
+    for l in cue_lines:
+        if l.lower().startswith("hint:"):
+            hint = nrm(l[5:])
+    log("keuze: " + key[:80])
+
+    choice = None
+    if key in kb["mem"] and nrm(kb["mem"][key]) in opts:
+        choice = opts.index(nrm(kb["mem"][key]))
+    if choice is None and hint and hint in kb["defs"]:
+        w = nrm(kb["defs"][hint])
+        if w in opts:
+            choice = opts.index(w)
+    if choice is None:
+        for l in cue_lines:
+            tr = kb["fr2en"].get(clean_sent(l))
+            if tr and nrm(tr) in opts:
+                choice = opts.index(nrm(tr))
+                break
+
+    if choice is None:
+        if ASK_UNKNOWN and ask_mc is not None:
+            idx = ask_mc(key[:120], labels)
+            if idx is None:
+                raise Stopped()
+            if idx >= 0:
+                choice = idx
+            else:
+                wait_user_answer()
+                g = find_green(vis(SEL["mc"]))
+                if g is not None:
+                    kb["mem"][key] = mc_label(g)
+                    save_kb()
+                return
+        else:
+            n = reveal_fail.get(key, 0)
+            dk = first(SEL["dont_know"])
+            if dk is None or n >= 3:
+                dump_debug("mc-geen-reveal")
+                raise RuntimeError("kan vraag niet beantwoorden of laten zien: " + key[:70])
+            log("  onbekend -> 'weet niet', antwoord leren")
+            click(dk)
+            pause(0.8)
+            g = find_green(vis(SEL["mc"]))
+            if g is None:
+                reveal_fail[key] = n + 1
+                dump_debug("mc-reveal-niet-groen")
+            else:
+                kb["mem"][key] = mc_label(g)
+                log("  geleerd: " + kb["mem"][key])
+                save_kb()
+                bump("geleerd")
+            return
+
+    click(btns[choice])
+    log("  -> " + labels[choice])
+    bump("mc")
+    pause(0.7)
+    g = find_green(vis(SEL["mc"]))
+    if g is not None:
+        kb["mem"][key] = mc_label(g)
+        save_kb()
+
+
+# ---------- klik in volgorde ----------
+def do_order():
+    n = len(vis(SEL["order"]))
+    log("volgorde: " + str(n) + " woorden")
+    for place in range(n):
+        btn = None
+        for b in vis(SEL["order"]):
+            if b.get_attribute("data-place") == str(place):
+                btn = b
+                break
+        if btn is None:
+            dump_debug("order-mist-knop")
+            raise RuntimeError("volgorde knop " + str(place) + " niet gevonden")
+        click(btn)
+        pause(random.uniform(0.3, 0.9))
+    bump("volgorde")
+
+
+# ---------- typen (best effort) ----------
+def do_typed(slide):
+    ls = lines_of(slide)
+    hint = ""
+    for l in ls:
+        if l.lower().startswith("hint:"):
+            hint = nrm(l[5:])
+    cue = " | ".join(ls[:4])[:90]
+    log("typen: " + cue)
+    dump_debug("typen")
+    word = kb["defs"].get(hint) if hint else None
+    ans = word.replace("...", " ").strip() if word else None
+    if ans is None and ASK_UNKNOWN and ask_open is not None:
+        res = ask_open(cue)
+        if res is None:
+            raise Stopped()
+        if res == "":
+            wait_user_answer()
+            return
+        ans = res
+    if ans:
+        log("  -> " + ans)
+        box = first(SEL["input"], slide)
+        if box is not None:
+            box.click()
+            box.send_keys(ans)
+            box.send_keys(Keys.ENTER)
+        else:
+            from selenium.webdriver.common.action_chains import ActionChains
+            ActionChains(driver).send_keys(ans).send_keys(Keys.ENTER).perform()
+        bump("getypt")
+        pause(0.8)
+        dump_debug("typen-na")
+        return
+    dk = first(SEL["dont_know"])
+    if dk is None:
+        dump_debug("typen-geen-knop")
+        raise RuntimeError("typvraag: geen antwoord en geen 'weet niet' knop")
+    log("  onbekend -> 'weet niet'")
+    click(dk)
+    pause(0.8)
+    dump_debug("typen-reveal")
+
+
+# ---------- leerscherm ----------
+def learn(slide):
+    ls = [l for l in lines_of(slide) if l.lower() not in ("continue", "already know")]
+    log("leren: " + " | ".join(ls)[:100])
+    dump_debug("leren")
+    if len(ls) >= 3 and ls[2].startswith("("):
+        kb["defs"][nrm(ls[2])] = ls[1]
+        if len(ls) >= 5:
+            kb["fr2en"][clean_sent(ls[-2])] = ls[-1]
+        save_kb()
+        bump("woorden")
+
+
+# ---------- hoofdlus ----------
+def goto_quiz():
+    if "/learning/" in driver.current_url:
+        return
+    link = first(SEL["quiz_link"])
+    if link is not None:
+        log("quiz openen...")
+        click(link)
+        pause(3)
+
+
+def try_restart():
+    for el in vis(SEL["restart"]):
+        try:
+            t = (el.text or "").strip()
+            if t and len(t) < 40 and RESTART_RE.search(t) and "know" not in t.lower():
+                log("opnieuw oefenen: " + t)
+                click(el)
+                pause(2)
+                return True
+        except StaleElementReferenceException:
+            continue
+    return False
+
+
+def step():
+    nxt = first(SEL["next"])
+    slide = get_slide()
+    if nxt is not None:
+        if heading(slide).startswith("learn"):
+            learn(slide)
+            pause(KNOW_DELAY)
+        click(nxt)
+        log("doorgaan")
+        return "ok"
+    if slide is None:
+        return "noslide"
+    if first(SEL["order"]):
+        do_order()
+    elif first(SEL["mc"]):
+        do_mc(slide)
+    else:
+        do_typed(slide)
+    return "ok"
+
+
+def signature():
+    s = get_slide()
+    return driver.current_url + "|" + (inner_text(s) if s is not None else "")
+
+
+def finish(msg):
+    save_kb()
+    if stats:
+        log("totaal: " + ", ".join(k + " " + str(v) for k, v in stats.items()))
+    return msg
+
+
+def run(opts=None):
+    opts = opts or {}
+    rounds = int(opts.get("rounds", 0))  # 0 = blijven herhalen
+    if not alive():
+        raise RuntimeError("browser is niet open")
+    load_kb()
+    dump_count.clear()
+    reveal_fail.clear()
+    stats.clear()
+    round_no = 1
+    last, same, restarts = None, 0, 0
+    try:
+        goto_quiz()
+        log("ronde 1")
+        while True:
+            check()
+            sig = signature()
+            same = same + 1 if sig == last else 0
+            last = sig
+            result = "ok"
+            if same < STUCK_LIMIT:
+                try:
+                    result = step()
+                except (StaleElementReferenceException, NoSuchElementException):
+                    pause(0.3)
+                    continue
+            if result == "noslide" or same >= STUCK_LIMIT:
+                if rounds and round_no >= rounds:
+                    log("rondes klaar")
+                    return finish("done")
+                if restarts < MAX_RESTARTS and try_restart():
+                    restarts += 1
+                    round_no += 1
+                    same, last = 0, None
+                    log("ronde " + str(round_no))
+                    continue
+                dump_debug("vast")
+                log("scherm verandert niet meer. kijk in de debugmap")
+                return finish("vast")
+            word_delay()
+    except Stopped:
+        log("gestopt")
+        return finish("stopped")
+    except RuntimeError as e:
+        log("gestopt: " + str(e))
+        return finish("fout")
