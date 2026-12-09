@@ -33,7 +33,7 @@ LOG_PATH = os.path.join(PARENT, "fluentubot.log")
 os.makedirs(PARENT, exist_ok=True)
 
 
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.8"
 INSTALLER_API = 99
 
 DELAY_MIN = 0.8
@@ -824,6 +824,9 @@ def letters_only(s):
 
 
 def click_check():
+    box = first("#quiz-answer-btn")
+    if box is not None and "disabled" in (box.get_attribute("class") or ""):
+        return False
     for b in vis(SEL["check"]):
         if "disabled" in (b.get_attribute("class") or ""):
             continue
@@ -841,6 +844,36 @@ def wait_result(seconds=3.5):
         if tip or first(SEL["next"]):
             return tip
     return ""
+
+
+BIG_SEL = "#translator-input, .js-quiz-answer-input-field, textarea, input[type='text']:not([disabled]), [contenteditable='true']"
+
+
+def find_big_input(slide=None):
+    el = first(BIG_SEL, slide) if slide is not None else None
+    return el or first(".quiz-container " + BIG_SEL.replace(", ", ", .quiz-container "))
+
+
+unknown_n = 0
+
+
+def do_unknown(head):
+    """scherm dat we niet herkennen. NOOIT 'weet niet' klikken: dat telt als fout en geeft herhaal-lessen."""
+    global unknown_n
+    unknown_n += 1
+    if unknown_n < 4:
+        pause(1.0)  # misschien nog aan het laden (vakjes verschijnen soms later)
+        return
+    if unknown_n == 4:
+        log("onbekend scherm '" + head[:40] + "': ik raak niets aan. stuur de debugmap")
+        dump_debug("onbekend")
+    if ASK_UNKNOWN and ask_open is not None:
+        res = ask_open("onbekend scherm: " + head[:60] + "\n(doe het zelf, klik daarna op OK of 'Zelf doen')")
+        if res is None:
+            raise Stopped()
+        wait_user_answer()
+    else:
+        pause(1.0)
 
 
 def do_speak():
@@ -865,13 +898,14 @@ def do_typed(slide):
     info = dom_info(slide)
 
     ids = [b.get_attribute("id") for b in vis(SEL["letters"])]
-    big = None if ids else first("textarea, input[type='text']", slide)
+    big = None if ids else find_big_input(slide)
 
     cands = []
-    if big is not None and info.get("studied"):
+    full_sentence = big is not None and not heading(slide).startswith("fill in the blank")
+    if full_sentence and info.get("studied"):
         cands.append(info["studied"])
     if info.get("word"):
-        cands.append(info["word"])
+        cands.append(info["word"].replace("...", " "))
     for w in find_defs(hint):
         cands.append(w.replace("...", " "))
     for l in ls:
@@ -1055,17 +1089,13 @@ def step():
         do_mc(slide)
     elif head.startswith("listen and repeat") or first(".quiz-speaking-mic-button"):
         do_speak()
-    elif first(SEL["letters"]) or first("textarea, input[type='text']", slide):
+    elif first(SEL["letters"]) or find_big_input(slide) is not None:
         do_typed(slide)
     else:
-        dk = dont_know_btn()
-        if dk is None:
-            pause(0.7)  # nog aan het laden of onbekend scherm: signatuur-check stopt als het blijft hangen
-        else:
-            log("onbekend scherm: " + head[:40] + " -> 'weet niet'")
-            dump_debug("onbekend")
-            click(dk)
-            pause(0.8)
+        do_unknown(head)
+        return "ok"
+    global unknown_n
+    unknown_n = 0
     return "ok"
 
 
@@ -1090,6 +1120,8 @@ def run(opts=None):
     dump_count.clear()
     reveal_fail.clear()
     stats.clear()
+    global unknown_n
+    unknown_n = 0
     round_no = 1
     last, same, restarts = None, 0, 0
     try:
