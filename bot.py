@@ -33,7 +33,7 @@ LOG_PATH = os.path.join(PARENT, "fluentubot.log")
 os.makedirs(PARENT, exist_ok=True)
 
 
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.11"
 INSTALLER_API = 99
 
 DELAY_MIN = 0.8
@@ -325,6 +325,11 @@ def open_browser(url):
         opts.add_argument("--lang=nl")
         opts.add_argument("--force-device-scale-factor=1")
         opts.add_argument("--start-maximized")
+        # voorkom dat chrome de pagina 'in slaap' zet als het venster niet actief/zichtbaar is
+        opts.add_argument("--disable-background-timer-throttling")
+        opts.add_argument("--disable-renderer-backgrounding")
+        opts.add_argument("--disable-backgrounding-occluded-windows")
+        opts.add_argument("--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling")
         if SYSTEM_BROWSER:
             opts.add_argument("--no-sandbox")
             opts.add_argument("--disable-dev-shm-usage")
@@ -355,6 +360,7 @@ def open_browser(url):
             driver.maximize_window()
         except Exception:
             pass
+        focus_emulation()
         file_log("browser open")
     driver.get(url)
 
@@ -377,6 +383,41 @@ def click(el):
     except Exception:
         driver.execute_script("arguments[0].click();", el)
 
+
+
+# ================= activiteit simuleren =================
+KEEPALIVE = True
+_last_nudge = 0.0
+_last_key = 0.0
+
+
+def focus_emulation():
+    """laat de pagina denken dat het venster focus heeft, ook als je ergens anders werkt."""
+    try:
+        driver.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    except Exception as e:
+        file_log("focus emulatie mislukt: " + type(e).__name__)
+
+
+def nudge(force=False):
+    """kleine muisbeweging (en soms een shift-toets) via echte browser-input, zodat fluentu niet denkt dat niemand er is."""
+    global _last_nudge, _last_key
+    if not KEEPALIVE or driver is None:
+        return
+    now = time.time()
+    if not force and now - _last_nudge < random.uniform(4, 9):
+        return
+    _last_nudge = now
+    try:
+        x, y = random.randint(40, 500), random.randint(40, 300)
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        if now - _last_key > random.uniform(25, 45):
+            _last_key = now
+            ev = {"key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16}
+            driver.execute_cdp_cmd("Input.dispatchKeyEvent", dict(ev, type="rawKeyDown"))
+            driver.execute_cdp_cmd("Input.dispatchKeyEvent", dict(ev, type="keyUp"))
+    except Exception as e:
+        file_log("nudge mislukt: " + type(e).__name__)
 
 
 # ================= fluentu logic =================
@@ -800,6 +841,7 @@ def do_order():
     if tip:
         log("  fluentu: " + tip)
     bump("volgorde")
+    ensure_continue()
 
 
 # ---------- typen (best effort) ----------
@@ -840,6 +882,7 @@ def wait_result(seconds=3.5):
     end = time.time() + seconds
     while time.time() < end:
         pause(0.25)
+        nudge()
         tip = answer_tip()
         if tip or first(SEL["next"]):
             return tip
@@ -874,6 +917,97 @@ def do_unknown(head):
         wait_user_answer()
     else:
         pause(1.0)
+
+
+CONT_JS = """
+const b = document.querySelector('#quiz-next-round button');
+if (!b) return 'none';
+const box = document.querySelector('#quiz-next-round');
+if (getComputedStyle(box).display === 'none') return 'hidden';
+b.click();
+return 'clicked';
+"""
+
+
+def ensure_continue(timeout=6.0):
+    """na een antwoord: wacht tot 'Continue' er is en klik (anders js-klik, anders Enter). nooit blijven hangen."""
+    from selenium.webdriver.common.action_chains import ActionChains
+    sig0 = signature()
+    end = time.time() + timeout
+    entered = False
+    while time.time() < end:
+        check()
+        nudge()
+        nxt = first(SEL["next"])
+        if nxt is not None:
+            click(nxt)
+            log("doorgaan")
+            return True
+        try:
+            r = driver.execute_script(CONT_JS)
+        except Exception:
+            r = None
+        if r == "clicked":
+            log("doorgaan (js)")
+            return True
+        if not entered and time.time() > end - timeout / 2:
+            nudge(True)
+        if not entered and time.time() > end - timeout / 2 and signature() == sig0:
+            ActionChains(driver).send_keys(Keys.ENTER).perform()
+            entered = True
+        pause(0.3)
+    log("  geen Continue gevonden na antwoord")
+    dump_debug("continue-mist")
+    return False
+
+
+CQ6_JS = """
+const q = (s) => document.querySelector(s);
+const en = ((q('.rectangle-text p') || {}).textContent || '').trim();
+const slots = [...document.querySelectorAll('#words-container li')].map(li => ({text: (li.textContent || '').trim(), pre: li.classList.contains('prefilled')}));
+const bank = [...document.querySelectorAll('#buttons-container button')].map(b => (b.textContent || '').trim());
+const ans = [...document.querySelectorAll('#correct-words-container li')].map(li => (li.textContent || '').trim());
+return {en: en, slots: slots, bank: bank, ans: ans};
+"""
+
+
+def cq6_info():
+    try:
+        return driver.execute_script(CQ6_JS) or {}
+    except Exception:
+        return {}
+
+
+def do_cq6():
+    """'Translate' met woordenbank zonder data-word/data-place (CQ6): antwoord zit niet in de html.
+    nog niet oplosbaar: antwoord laten zien en leren, of de gebruiker laten doen."""
+    info = cq6_info()
+    en = info.get("en", "")
+    log("vertaal-oefening zonder data-place: " + en[:60] + " | bank: " + ", ".join(info.get("bank", [])))
+    dump_debug("cq6")
+    if ASK_UNKNOWN and ask_open is not None:
+        res = ask_open("dit oefentype kan ik nog niet:\n" + en[:80] + "\n(doe het zelf, klik daarna op OK)")
+        if res is None:
+            raise Stopped()
+        wait_user_answer()
+        return
+    dk = dont_know_btn()
+    if dk is None:
+        pause(1.0)
+        return
+    log("  -> 'weet niet', antwoord lezen")
+    click(dk)
+    pause(0.8)
+    ans = [w for w in cq6_info().get("ans", []) if w]
+    if ans and en:
+        fr = tidy(" ".join(ans))
+        kb["en2fr"][sent_key(en)] = fr
+        kb["fr2en"][sent_key(fr)] = en
+        save_kb()
+        log("  antwoord was: " + fr)
+    dump_debug("cq6-reveal")
+    bump("cq6")
+    ensure_continue()
 
 
 def do_speak():
@@ -965,8 +1099,7 @@ def do_typed(slide):
     tip = wait_result()
     if tip:
         log("  fluentu: " + tip)
-    if not first(SEL["next"]):
-        dump_debug("typen-niet-gelukt")
+    ensure_continue()
 
 
 # ---------- leerscherm ----------
@@ -1089,6 +1222,8 @@ def step():
         do_mc(slide)
     elif head.startswith("listen and repeat") or first(".quiz-speaking-mic-button"):
         do_speak()
+    elif first("#words-container") and first("#buttons-container"):
+        do_cq6()
     elif first(SEL["letters"]) or find_big_input(slide) is not None:
         do_typed(slide)
     else:
@@ -1129,8 +1264,10 @@ def run(opts=None):
             scan_video_page()
         goto_quiz()
         log("ronde 1")
+        focus_emulation()
         while True:
             check()
+            nudge()
             sig = signature()
             same = same + 1 if sig == last else 0
             last = sig

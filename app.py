@@ -160,6 +160,7 @@ class App:
         self.delay_max = tk.DoubleVar(value=dmax)
         self.know_delay = tk.DoubleVar(value=num(s.get("know_delay"), bot_mod.KNOW_DELAY))
         self.ask_unknown = tk.BooleanVar(value=bool(s.get("ask_unknown", False)))
+        self.keepalive = tk.BooleanVar(value=bool(s.get("keepalive", True)))
         self.dark = tk.BooleanVar(value=bool(s.get("dark", False)))
         self.apply_options(False)
 
@@ -211,6 +212,10 @@ class App:
         ttk.Checkbutton(
             opt, text="Onbekende vraag: vraag mij (anders klikt de bot 'Don't know' en leert het antwoord)",
             variable=self.ask_unknown, command=self.apply_options,
+        ).pack(anchor="w", padx=8, pady=(0, 2))
+        ttk.Checkbutton(
+            opt, text="Activiteit simuleren (muis/toets), tegen 'inactief' gedrag van de site",
+            variable=self.keepalive, command=self.apply_options,
         ).pack(anchor="w", padx=8, pady=(0, 6))
 
         ctl = ttk.Frame(r)
@@ -289,6 +294,7 @@ class App:
         bot_mod.DELAY_MAX = float(self.delay_max.get())
         bot_mod.KNOW_DELAY = float(self.know_delay.get())
         bot_mod.ASK_UNKNOWN = bool(self.ask_unknown.get())
+        bot_mod.KEEPALIVE = bool(self.keepalive.get())
         if save:
             self.save_settings()
 
@@ -390,6 +396,7 @@ class App:
                 "url": self.url.get().strip(),
                 "rounds": self.get_rounds(),
                 "ask_unknown": bool(self.ask_unknown.get()),
+                "keepalive": bool(self.keepalive.get()),
                 "delay_min": float(self.delay_min.get()),
                 "delay_max": float(self.delay_max.get()),
                 "know_delay": float(self.know_delay.get()),
