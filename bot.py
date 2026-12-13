@@ -33,7 +33,7 @@ LOG_PATH = os.path.join(PARENT, "fluentubot.log")
 os.makedirs(PARENT, exist_ok=True)
 
 
-APP_VERSION = "1.0.17"
+APP_VERSION = "1.0.19"
 INSTALLER_API = 99
 
 DELAY_MIN = 0.8
@@ -817,33 +817,63 @@ def do_mc(slide):
 
 
 # ---------- klik in volgorde ----------
+def order_button_pos(btn, toks, ptr):
+    """waar staat het woord van deze knop in de franse zin (vanaf ptr)? (positie, lengte) of (None, 0)."""
+    wt = cq6_tokens(btn.get_attribute("data-word") or btn.get_attribute("textContent") or "")
+    if not toks or not wt:
+        return None, 0
+    for i in range(ptr, len(toks) - len(wt) + 1):
+        if toks[i:i + len(wt)] == wt:
+            return i, len(wt)
+    return None, 0
+
+
 def do_order():
     # data-place = positie in de hele zin (inclusief al ingevulde woorden en leestekens),
-    # dus de knoppen hebben bv. 2, 4, 7, 6. gewoon oplopend klikken.
-    remember_sentence(dom_info(get_slide()) if get_slide() is not None else {})
-    places = []
+    # dus de knoppen hebben bv. 2, 4, 7, 6. oplopend klikken.
+    # afleiders kunnen DEZELFDE data-place hebben als het juiste woord (la/le): dan beslist de franse zin.
+    slide = get_slide()
+    info = dom_info(slide) if slide is not None else {}
+    remember_sentence(info)
+    target = info.get("studied") or ""
+    if not target:
+        en = cq6_info().get("en", "")
+        target = kb["en2fr"].get(sent_key(en), "") if en else ""
+    toks = cq6_tokens(target) if target else []
+    places = set()
     for b in vis(SEL["order"]):
         p = (b.get_attribute("data-place") or "").strip()
         if p.lstrip("-").isdigit():
-            places.append(int(p))
-    places.sort()
-    log("volgorde: " + str(len(places)) + " woorden")
+            places.add(int(p))
+    places = sorted(places)
+    log("volgorde: " + str(len(places)) + " plekken" + ("" if toks else " (zin onbekend)"))
     if not places:
         dump_debug("order-geen-places")
         raise RuntimeError("volgorde: geen data-place gevonden")
+    ptr = 0
     for place in places:
-        btn = None
+        cands = []
         for _ in range(6):
-            for b in vis(SEL["order"]):
-                if b.get_attribute("data-place") == str(place):
-                    btn = b
-                    break
-            if btn is not None:
+            cands = [b for b in vis(SEL["order"]) if b.get_attribute("data-place") == str(place)]
+            if cands:
                 break
             pause(0.3)
-        if btn is None:
+        if not cands:
             dump_debug("order-mist-knop")
             raise RuntimeError("volgorde knop " + str(place) + " niet gevonden")
+        btn = cands[0]
+        best = None
+        for b in cands:
+            pos, n = order_button_pos(b, toks, ptr)
+            if pos is not None and (best is None or pos < best[0]):
+                best = (pos, b, n)
+        if best is not None:
+            btn = best[1]
+            ptr = best[0] + best[2]
+            if len(cands) > 1:
+                log("  plek " + str(place) + ": " + (btn.get_attribute("data-word") or "?") + " (afleider overgeslagen)")
+        elif len(cands) > 1:
+            log("  plek " + str(place) + ": twee knoppen, zin onbekend, eerste genomen")
         click(btn)
         pause(random.uniform(0.3, 0.9))
     pause(0.3)
@@ -1379,7 +1409,52 @@ def try_restart():
     return False
 
 
+RESULTS_CSS = ".game-results, .daily-goal-content"
+
+
+def ref_video_url():
+    try:
+        r = driver.execute_script("return document.referrer || ''") or ""
+    except Exception:
+        r = ""
+    return r if "/video/" in r else None
+
+
+def wait_results_done(timeout=25):
+    """eindscherm ('Brilliant! +228'): even wachten tot de animatie klaar is en de voortgang is opgeslagen."""
+    pts = ""
+    try:
+        el = first(".js-points-val")
+        pts = (el.text or "").strip() if el is not None else ""
+    except Exception:
+        pass
+    log("ronde klaar" + (", +" + pts + " punten" if pts else "") + ". even wachten...")
+    end = time.time() + timeout
+    while time.time() < end:
+        check()
+        nudge()
+        if first(SEL["next"]):
+            break
+        pause(0.5)
+    pause(random.uniform(2.0, 3.5))
+
+
+def open_url(url):
+    from selenium.common.exceptions import UnexpectedAlertPresentException
+    for _ in range(2):
+        try:
+            driver.get(url)
+            return
+        except UnexpectedAlertPresentException:
+            try:
+                driver.switch_to.alert.accept()
+            except Exception:
+                pass
+
+
 def step():
+    if first(RESULTS_CSS):
+        return "results"
     nxt = first(SEL["next"])
     slide = get_slide()
     if nxt is not None:
@@ -1439,10 +1514,15 @@ def run(opts=None):
     cq6_tried.clear()
     round_no = 1
     last, same, restarts = None, 0, 0
+    empty_rounds = 0
     try:
+        video_url = driver.current_url if "/video/" in driver.current_url else ref_video_url()
         if "/video/" in driver.current_url:
             scan_video_page()
         goto_quiz()
+        if video_url is None:
+            video_url = ref_video_url()
+        mark = sum(stats.values())
         log("ronde 1")
         focus_emulation()
         while True:
@@ -1458,6 +1538,28 @@ def run(opts=None):
                 except (StaleElementReferenceException, NoSuchElementException):
                     pause(0.3)
                     continue
+            if result == "results":
+                wait_results_done()
+                empty_rounds = empty_rounds + 1 if sum(stats.values()) == mark else 0
+                if rounds and round_no >= rounds:
+                    log("rondes klaar")
+                    return finish("done")
+                if empty_rounds >= 2:
+                    log("twee rondes zonder iets te doen: klaar?")
+                    return finish("done")
+                if not video_url:
+                    log("geen video-link bekend (begin op de videopagina). gestopt.")
+                    return finish("done")
+                log("terug naar de video: " + video_url)
+                open_url(video_url)
+                pause(3)
+                scan_video_page()
+                goto_quiz()
+                round_no += 1
+                mark = sum(stats.values())
+                same, last = 0, None
+                log("ronde " + str(round_no))
+                continue
             if result == "noslide" or same >= STUCK_LIMIT:
                 if rounds and round_no >= rounds:
                     log("rondes klaar")
