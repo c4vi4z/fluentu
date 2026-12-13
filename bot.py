@@ -33,7 +33,7 @@ LOG_PATH = os.path.join(PARENT, "fluentubot.log")
 os.makedirs(PARENT, exist_ok=True)
 
 
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.17"
 INSTALLER_API = 99
 
 DELAY_MIN = 0.8
@@ -699,6 +699,15 @@ def dom_info(slide):
         return {}
 
 
+def remember_sentence(info):
+    """franse zin + engelse vertaling uit de vraag-html onthouden. later nodig voor de bankknoppen-oefening (CQ6)."""
+    fr, en = info.get("studied", ""), info.get("native", "")
+    if sent_key(fr) and sent_key(en) and kb["en2fr"].get(sent_key(en)) != tidy(fr):
+        kb["fr2en"][sent_key(fr)] = en
+        kb["en2fr"][sent_key(en)] = tidy(fr)
+        save_kb()
+
+
 def wait_user_answer(timeout=180):
     end = time.time() + timeout
     while time.time() < end:
@@ -731,6 +740,7 @@ def do_mc(slide):
 
     choice = None
     info = dom_info(slide)
+    remember_sentence(info)
     if info.get("ispeech"):
         for i, b in enumerate(btns):
             if b.get_attribute("data-tkn-ispeech-id") == info["ispeech"]:
@@ -810,6 +820,7 @@ def do_mc(slide):
 def do_order():
     # data-place = positie in de hele zin (inclusief al ingevulde woorden en leestekens),
     # dus de knoppen hebben bv. 2, 4, 7, 6. gewoon oplopend klikken.
+    remember_sentence(dom_info(get_slide()) if get_slide() is not None else {})
     places = []
     for b in vis(SEL["order"]):
         p = (b.get_attribute("data-place") or "").strip()
@@ -978,30 +989,197 @@ def cq6_info():
         return {}
 
 
+cq6_tried = set()
+
+
+def type_on_page(text):
+    from selenium.webdriver.common.action_chains import ActionChains
+    ActionChains(driver).send_keys(text).perform()
+
+
+def cq6_tokens(s):
+    return re.findall(r"\w+'?", nrm(s))
+
+
+# Elke lege slot heeft min-width = breedte van het juiste woord (14px Source Sans, afgerond).
+# Na elke klik komt er een nieuwe bank van 4 woorden voor het volgende slot: kies het woord waarvan de breedte past.
+CQ6_SLOT_JS = """
+const li = document.querySelector('#words-container li.active');
+const empties = document.querySelectorAll('#words-container li.empty').length;
+const w = li ? parseFloat(li.style.minWidth) : NaN;
+return {w: isNaN(w) ? null : w, empties: empties, idx: li ? li.getAttribute('data-index') : null};
+"""
+
+CQ6_MEASURE_JS = """
+const labels = arguments[0];
+const root = document.querySelector('#words-container') || document.body;
+const fam = getComputedStyle(root).fontFamily || 'sans-serif';
+const c = document.createElement('canvas').getContext('2d');
+c.font = '400 14px ' + fam;
+const m = (s) => c.measureText(s).width;
+return labels.map(l => l.indexOf('...') >= 0
+  ? [m(l.split('...')[0].trim())]
+  : [m(l)]);
+"""
+
+
+def cq6_candidates(slot_w, widths, tol=1.0):
+    """indexen van knoppen waarvan de breedte bij het slot past (slot = afgeronde breedte), beste eerst."""
+    if slot_w is None:
+        return []
+    diffs = [min(abs(slot_w - c) for c in cands) if cands else 999.0 for cands in widths]
+    return [i for i in sorted(range(len(diffs)), key=lambda i: diffs[i]) if diffs[i] <= tol]
+
+
+def cq6_def_score(label, en_norm):
+    """hoeveel van de bekende engelse betekenissen van dit woord staan in de engelse zin?"""
+    names = {nrm(label), nrm(label.split("...")[0])}
+    score = 0
+    for k in kb["defs"]:
+        parts = k.split("|", 2)
+        if len(parts) < 3 or parts[2] not in names:
+            continue
+        for d in parts[1].split(";"):
+            d = d.strip()
+            if len(d) >= 2 and re.search(r"(?<!\w)" + re.escape(d) + r"(?!\w)", en_norm):
+                score += 1
+    return score
+
+
+def cq6_kb_pick(labels, toks, ptr):
+    """fallback: knop waarvan de woorden direct op de volgende plek in de franse zin staan."""
+    best, best_len = None, 0
+    for i, lab in enumerate(labels):
+        if "..." in lab:
+            continue
+        lt = cq6_tokens(lab)
+        if lt and toks[ptr:ptr + len(lt)] == lt and len(lt) > best_len:
+            best, best_len = i, len(lt)
+    return best, best_len
+
+
+def cq6_state():
+    try:
+        return driver.execute_script(CQ6_SLOT_JS) or {}
+    except Exception:
+        return {}
+
+
+def cq6_solve(target=None, english=""):
+    """vul alle lege slots door steeds het juiste woord uit de bank te klikken. True als alle slots vol zijn."""
+    toks = cq6_tokens(target) if target else []
+    en_norm = nrm(english)
+    ptr = 0
+    chosen = []
+    stuck = 0
+    for _ in range(80):
+        check()
+        nudge()
+        st = cq6_state()
+        if st.get("empties") == 0:
+            break
+        bank = vis("#buttons-container button")
+        if not bank:
+            pause(0.4)
+            stuck += 1
+            if stuck > 12:
+                break
+            continue
+        labels = [(b.get_attribute("textContent") or "").strip() for b in bank]
+        try:
+            widths = driver.execute_script(CQ6_MEASURE_JS, labels)
+        except Exception:
+            widths = None
+        idx, why = None, ""
+        cands = cq6_candidates(st.get("w"), widths) if widths else []
+        if len(cands) == 1:
+            idx, why = cands[0], "breedte"
+        elif len(cands) > 1:
+            pool = cands
+            k, n = cq6_kb_pick([labels[i] for i in pool], toks, ptr) if toks else (None, 0)
+            if k is not None:
+                idx, why = pool[k], "breedte+zin"
+                ptr += n
+            else:
+                sc = [cq6_def_score(labels[i], en_norm) for i in pool]
+                top = max(sc)
+                if top > 0 and sc.count(top) == 1:
+                    idx, why = pool[sc.index(top)], "breedte+betekenis"
+        elif toks:
+            k, n = cq6_kb_pick(labels, toks, ptr)
+            if k is not None:
+                idx, why = k, "zin"
+                ptr += n
+        if idx is None and chosen and cands:
+            idx, why = cands[0], "gok"  # halverwege kun je niet meer terug
+        if why == "breedte" and toks:
+            lt = cq6_tokens(labels[idx])
+            if "..." not in labels[idx] and toks[ptr:ptr + len(lt)] == lt:
+                ptr += len(lt)
+        if idx is None:
+            log("  niet zeker welk woord (breedte " + str(st.get("w")) + "): " + ", ".join(labels))
+            return False
+        log("  " + str(len(chosen) + 1) + ". " + labels[idx] + "  (" + why + ")")
+        click(bank[idx])
+        chosen.append(labels[idx])
+        bump("cq6-woord")
+        # wacht tot het volgende slot actief is of de bank vernieuwd is
+        end = time.time() + 3.0
+        while time.time() < end:
+            pause(0.2)
+            st2 = cq6_state()
+            if st2.get("idx") != st.get("idx") or st2.get("empties") != st.get("empties"):
+                break
+        pause(random.uniform(0.15, 0.4))
+    return bool(chosen) and cq6_state().get("empties") == 0
+
+
+def cq6_submit():
+    dump_debug("cq6-poging")
+    pause(0.3)
+    if not click_check():
+        type_on_page(Keys.ENTER)
+    tip = wait_result()
+    if tip:
+        log("  fluentu: " + tip)
+    return ("correct" in tip) and ("incorrect" not in tip)
+
+
 def do_cq6():
-    """'Translate' met woordenbank zonder data-word/data-place (CQ6): antwoord zit niet in de html.
-    nog niet oplosbaar: antwoord laten zien en leren, of de gebruiker laten doen."""
+    """'Translate' met woordenbank (CQ6): per slot een bank van 4 woorden, kies het juiste (breedte-methode)."""
     info = cq6_info()
     en = info.get("en", "")
-    log("vertaal-oefening zonder data-place: " + en[:60] + " | bank: " + ", ".join(info.get("bank", [])))
+    log("vertaal-oefening (bank per slot): " + en[:60])
     dump_debug("cq6")
-    if ASK_UNKNOWN and ask_open is not None:
-        res = ask_open("dit oefentype kan ik nog niet:\n" + en[:80] + "\n(doe het zelf, klik daarna op OK)")
+    key = sent_key(en)
+    target = kb["en2fr"].get(key)
+    done = cq6_solve(target, en)
+    if done:
+        cq6_submit()
+        bump("cq6-ok")
+        ensure_continue()
+        return
+    log("  oplossen lukte niet")
+    if ASK_UNKNOWN and ask_open is not None and first(SEL["next"]) is None:
+        res = ask_open("dit oefentype kan ik niet oplossen:\n" + en[:80] + "\n(doe het zelf, klik daarna op OK)")
         if res is None:
             raise Stopped()
         wait_user_answer()
         return
-    dk = dont_know_btn()
-    if dk is None:
-        pause(1.0)
-        return
-    log("  -> 'weet niet', antwoord lezen")
-    click(dk)
-    pause(0.8)
+    if first(SEL["next"]) is None:
+        dk = dont_know_btn()
+        if dk is not None:
+            log("  -> 'weet niet', antwoord lezen")
+            click(dk)
+        else:
+            log("  geen 'weet niet' meer -> indienen, fout antwoord toont het juiste")
+            if not click_check():
+                type_on_page(Keys.ENTER)
+        pause(0.8)
     ans = [w for w in cq6_info().get("ans", []) if w]
     if ans and en:
         fr = tidy(" ".join(ans))
-        kb["en2fr"][sent_key(en)] = fr
+        kb["en2fr"][key] = fr
         kb["fr2en"][sent_key(fr)] = en
         save_kb()
         log("  antwoord was: " + fr)
@@ -1030,6 +1208,7 @@ def do_typed(slide):
     log("typen: " + " | ".join(ls[:4])[:90])
     dump_debug("typen")
     info = dom_info(slide)
+    remember_sentence(info)
 
     ids = [b.get_attribute("id") for b in vis(SEL["letters"])]
     big = None if ids else find_big_input(slide)
@@ -1257,6 +1436,7 @@ def run(opts=None):
     stats.clear()
     global unknown_n
     unknown_n = 0
+    cq6_tried.clear()
     round_no = 1
     last, same, restarts = None, 0, 0
     try:

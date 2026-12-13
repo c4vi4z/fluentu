@@ -84,9 +84,27 @@ mkdir -p "$DEST/app"
 cp "$SRC/app.py" "$SRC/bot.py" "$SRC/updater.py" "$DEST/app/"
 [ -f "$SRC/icon.png" ] && cp "$SRC/icon.png" "$DEST/app/icon.png"
 
-VPY="$DEST/.venv-fluentu/bin/python"
+VENV="$DEST/.venv-fluentu"
+VPY="$VENV/bin/python"
+# een bestaande venv kan stuk zijn (bv. na een python-upgrade): dan opnieuw maken
+if [ -x "$VPY" ] && ! "$VPY" -m pip --version >/dev/null 2>&1; then
+  echo "venv is stuk (waarschijnlijk is python geupdatet), opnieuw maken..."
+  rm -rf "$VENV"
+fi
 if [ ! -x "$VPY" ]; then
-  "$PY" -m venv "$DEST/.venv-fluentu" || { echo "venv maken mislukt (debian/ubuntu: sudo apt install python3-venv)"; exit 1; }
+  "$PY" -m venv "$VENV" || { echo "venv maken mislukt (debian/ubuntu: sudo apt install python3-venv)"; exit 1; }
+fi
+if ! "$VPY" -m pip --version >/dev/null 2>&1; then
+  "$VPY" -m ensurepip --upgrade >/dev/null 2>&1 || true
+fi
+if ! "$VPY" -m pip --version >/dev/null 2>&1; then
+  echo "pip ontbreekt in de venv, opnieuw met systeem-pip..."
+  rm -rf "$VENV"
+  "$PY" -m venv --system-site-packages "$VENV" || { echo "venv maken mislukt"; exit 1; }
+fi
+if ! "$VPY" -m pip --version >/dev/null 2>&1; then
+  echo "geen pip gevonden. fedora: sudo dnf install python3-pip   debian/ubuntu: sudo apt install python3-pip python3-venv"
+  exit 1
 fi
 "$VPY" -m pip install --quiet selenium
 
